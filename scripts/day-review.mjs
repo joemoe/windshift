@@ -47,7 +47,7 @@ function detect(relaxed = false) {
     const ok = [];   // window end indices that qualify
     for (let i = 0; i < a.length; i++) {
       const end = a[i].t, w = a.filter(x => x.t > end - 120 * 60e3 && x.t <= end);
-      const loc = locH(end); if (loc < 9 || loc > 20.01 || w.length < 11) continue;
+      const loc = locH(end); if (loc < 10 || loc > 20.01 || w.length < 11) continue;
       const ds = dayStart(locDay(end)); if (rainIn(ds + 8 * 3600e3, ds + 18 * 3600e3).mm > 3) continue;   // rainy day
       const m = w.reduce((s, x) => s + x.ff, 0) / w.length, mn = Math.min(...w.map(x => x.ff));
       const sd = Math.sqrt(w.reduce((s, x) => s + (x.ff - m) ** 2, 0) / (w.length - 1));
