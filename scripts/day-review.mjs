@@ -13,7 +13,11 @@ const KN = 1.94384, LAKE = ['lindau', 'bregenz', 'rohrspitz', 'altenrhein'];
 
 // ---- local-day boundaries (Europe/Vienna) ----
 const off = d => { const p = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Vienna', timeZoneName: 'shortOffset' }).formatToParts(d).find(x => x.type === 'timeZoneName').value; const m = p.match(/([+-]\d+)/); return (m ? +m[1] : 0) * 3600e3; };
-const t0 = Date.parse(DAY + 'T00:00:00Z') - off(new Date(Date.parse(DAY + 'T12:00:00Z'))), t1 = t0 + 24 * 3600e3;
+const WEEK = process.env.WEEK === 'true';   // weekly summary: the 7 days ending with DAY
+const dayStart = d => Date.parse(d + 'T00:00:00Z') - off(new Date(Date.parse(d + 'T12:00:00Z')));
+const t1 = dayStart(DAY) + 24 * 3600e3, t0 = WEEK ? t1 - 7 * 24 * 3600e3 : dayStart(DAY);
+const locH = t => { const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Vienna', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(t)).split(':'); return +p[0] + p[1] / 60; };
+const locDay = t => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Vienna' }).format(new Date(t));
 const hh = t => new Intl.DateTimeFormat('de-AT', { timeZone: 'Europe/Vienna', hour: '2-digit', minute: '2-digit' }).format(new Date(t));
 
 // ---- observations of the day ----
@@ -36,20 +40,22 @@ const rainIn = (a, b) => { const v = Object.entries(RAIN).filter(([k]) => +k >= 
 
 // ---- good-window detection on raw lake observations ----
 // good = 8–16 kn mean over >= 2 h, steady (speed + direction), gusts <= 22 kn, mostly dry, daytime
-function detect() {
+function detect(relaxed = false) {
   let best = null;
   for (const id of LAKE) {
     const a = rows.filter(r => r.station_id === id && r.ff != null && r.dd != null).map(r => ({ t: Date.parse(r.ts), ff: r.ff, dd: r.dd, fx: r.fx }));
     const ok = [];   // window end indices that qualify
     for (let i = 0; i < a.length; i++) {
       const end = a[i].t, w = a.filter(x => x.t > end - 120 * 60e3 && x.t <= end);
-      const loc = (end - t0) / 3600e3; if (loc < 9 || loc > 20.01 || w.length < 11) continue;
+      const loc = locH(end); if (loc < 9 || loc > 20.01 || w.length < 11) continue;
+      const ds = dayStart(locDay(end)); if (rainIn(ds + 8 * 3600e3, ds + 18 * 3600e3).mm > 3) continue;   // rainy day
       const m = w.reduce((s, x) => s + x.ff, 0) / w.length, mn = Math.min(...w.map(x => x.ff));
       const sd = Math.sqrt(w.reduce((s, x) => s + (x.ff - m) ** 2, 0) / (w.length - 1));
       const S = w.reduce((s, x) => s + Math.sin(x.dd * Math.PI / 180), 0) / w.length, C = w.reduce((s, x) => s + Math.cos(x.dd * Math.PI / 180), 0) / w.length;
       const R = Math.min(0.999999, Math.hypot(S, C)), dstd = Math.sqrt(-2 * Math.log(R)) * 180 / Math.PI;
       const gx = Math.max(...w.map(x => x.fx || 0)), rn = rainIn(end - 120 * 60e3, end);
-      if (m * KN >= 8 && m * KN <= 16 && mn * KN >= 5.5 && gx * KN <= 22 && sd / m <= 0.3 && dstd <= 25 && rn.mm <= 0.5 && rn.wet <= 0.15) ok.push(end);
+      if (relaxed ? (m * KN >= 5 && gx * KN <= 22 && dstd <= 35 && rn.mm <= 0.5)
+                  : (m * KN >= 8 && m * KN <= 16 && mn * KN >= 5.5 && gx * KN <= 22 && sd / m <= 0.3 && dstd <= 25 && rn.mm <= 0.5 && rn.wet <= 0.15)) ok.push(end);
     }
     if (!ok.length) continue;
     // merge consecutive window ends into periods
@@ -61,7 +67,7 @@ function detect() {
       const m = w.reduce((s, x) => s + x.ff, 0) / w.length, gx = Math.max(...w.map(x => x.fx || 0));
       const S = w.reduce((s, x) => s + Math.sin(x.dd * Math.PI / 180), 0) / w.length, C = w.reduce((s, x) => s + Math.cos(x.dd * Math.PI / 180), 0) / w.length;
       const dir = (Math.atan2(S, C) * 180 / Math.PI + 360) % 360, dstd = Math.sqrt(-2 * Math.log(Math.min(0.999999, Math.hypot(S, C)))) * 180 / Math.PI;
-      const cand = { id, start, end: e1, hours: (e1 - start) / 3600e3, mean: m, gust: gx, dir, dstd, rain: rainIn(start, e1).mm };
+      const cand = { id, start, end: e1, hours: (e1 - start) / 3600e3, mean: m, gust: gx, dir, dstd, rain: rainIn(start, e1).mm, relaxed };
       if (!best || cand.hours * cand.mean > best.hours * best.mean) best = cand;
     }
   }
@@ -78,7 +84,14 @@ function manualWin() {
 }
 const dayRain = rainIn(t0 + 8 * 3600e3, t0 + 18 * 3600e3).mm;
 console.log('daytime rain mm', dayRain.toFixed(1));
-const win = manualWin() || (dayRain > 3 ? (console.log('Rainy day (> 3 mm 8–18 h) – no good-day post.'), null) : detect());
+const win = WEEK ? (detect() || detect(true)) : (manualWin() || (dayRain > 3 ? (console.log('Rainy day (> 3 mm 8–18 h) – no good-day post.'), null) : detect()));
+if (win) win.ds = dayStart(locDay(win.start));
+// week overview: per day max hourly mean (lake stations) + daytime rain
+const WEEKDAYS = [];
+if (WEEK) for (let d = t0; d < t1; d += 24 * 3600e3) { const day = locDay(d + 12 * 3600e3), ds = dayStart(day); let mx = 0;
+  for (const id of LAKE) { const a = rows.filter(r => r.station_id === id && r.ff != null && Date.parse(r.ts) >= ds + 8 * 3600e3 && Date.parse(r.ts) <= ds + 18 * 3600e3);
+    for (let i = 5; i < a.length; i++) { const m = a.slice(i - 5, i + 1).reduce((s, x) => s + x.ff, 0) / 6; if (m > mx) mx = m; } }
+  WEEKDAYS.push({ day, ds, maxKn: mx * KN, rain: rainIn(ds + 8 * 3600e3, ds + 18 * 3600e3).mm }); }
 console.log('window', win && { ...win, start: hh(win.start), end: hh(win.end) });
 
 // ---- page: replay fit + render ----
@@ -89,11 +102,12 @@ page.on('pageerror', e => console.log('pageerror', e.message));
 await page.goto(SITE + '?review=' + Date.now(), { waitUntil: 'networkidle' });
 await page.waitForFunction(() => { try { return !!UPDATED && typeof refit === 'function' && !!MAP; } catch (e) { return false; } }, null, { timeout: 60000 });
 
-const out = await page.evaluate(async ({ rows, t0, t1, win, DAY }) => {
+const out = await page.evaluate(async ({ rows, t0, t1, win, DAY, WEEK, WEEKDAYS }) => {
   DATA = {}; for (const r of rows) (DATA[r.station_id] || (DATA[r.station_id] = [])).push({ t: new Date(r.ts), dd: r.dd, ff: r.ff, fx: r.fx });
   MODE = 'live';
   const fits = [];
-  for (let t = t0; t < t1 && t <= Date.now(); t += 10 * 60e3) { refit(t); if (FIT) fits.push({ ts: new Date(t).toISOString(), s: FIT.S, n: Object.keys(FIT.S).length }); }
+  const fa = WEEK && win ? Math.floor(win.start / 600e3) * 600e3 : t0, fb = WEEK && win ? win.end + 1 : t1;
+  for (let t = fa; t < fb && t <= Date.now(); t += 10 * 60e3) { refit(t); if (FIT) fits.push({ ts: new Date(t).toISOString(), s: FIT.S, n: Object.keys(FIT.S).length }); }
   if (!win) return { fits, version: MODEL_VERSION };
 
   // average system strengths over the window
@@ -114,7 +128,7 @@ const out = await page.evaluate(async ({ rows, t0, t1, win, DAY }) => {
   const logo = await new Promise(r => { const i = new Image(); i.onload = () => r(i); i.onerror = () => r(null); i.src = 'favicon.svg'; }); if (logo) c.drawImage(logo, 44, 40, 64, 64);
   c.fillStyle = '#e8f1f5'; c.font = F(800, 32); c.fillText('Windshift', 118, 84);
   const dstr = new Date(win.start).toLocaleDateString('de-AT', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'Europe/Vienna' });
-  c.fillStyle = '#4fc3a1'; c.font = F(700, 26); c.fillText('GUTER SEGELTAG · ' + dstr.toUpperCase(), 60, 176);
+  c.fillStyle = '#4fc3a1'; c.font = F(700, 26); c.fillText((WEEK ? 'BESTER MOMENT DER WOCHE · ' : 'GUTER SEGELTAG · ') + dstr.toUpperCase(), 60, 176);
   const st = STATIONS.find(s => s.id === win.id), k = v => Math.round(v * 1.94384);
   const hm = t => new Date(t).toLocaleTimeString('de-AT', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Vienna' });
   c.fillStyle = '#e8f1f5'; c.font = F(800, 62); c.fillText(`${st.name}, ${hm(win.start)}–${hm(win.end)}`, 60, 252);
@@ -123,7 +137,7 @@ const out = await page.evaluate(async ({ rows, t0, t1, win, DAY }) => {
   tiles.forEach(([v, l], i) => { const x = 60 + i * 245; c.fillStyle = '#112230'; shRound(c, x, 290, 225, 130, 18); c.fill(); c.strokeStyle = '#21414f'; c.lineWidth = 2; c.stroke();
     c.fillStyle = i < 2 ? shCol(color(i ? win.gust : win.mean)) : '#e8f1f5'; c.font = F(800, 44); c.fillText(v, x + 22, 358); c.fillStyle = '#8aa6b3'; c.font = F(600, 22); c.fillText(l, x + 22, 396); });
   // chart: lake stations 08–20 h
-  const cx = 110, cy = 470, cw = 900, ch = 280, ta = t0 + 8 * 3600e3, tb = t0 + 20 * 3600e3, vmax = Math.max(16, Math.ceil(k(win.gust) / 4) * 4);
+  const cx = 110, cy = 470, cw = 900, ch = 280, ta = win.ds + 8 * 3600e3, tb = win.ds + 20 * 3600e3, vmax = Math.max(16, Math.ceil(k(win.gust) / 4) * 4);
   const X = t => cx + (t - ta) / (tb - ta) * cw, Y = v => cy + ch - Math.min(vmax, v * 1.94384) / vmax * ch;
   c.fillStyle = 'rgba(79,195,161,.14)'; c.fillRect(X(win.start), cy, X(win.end) - X(win.start), ch);
   c.font = F(500, 20); c.fillStyle = '#8aa6b3'; c.strokeStyle = 'rgba(255,255,255,.12)'; c.lineWidth = 1;
@@ -145,6 +159,34 @@ const out = await page.evaluate(async ({ rows, t0, t1, win, DAY }) => {
   c.strokeStyle = '#21414f'; c.lineWidth = 2; c.beginPath(); c.moveTo(60, H - 92); c.lineTo(W - 60, H - 92); c.stroke();
   c.fillStyle = '#e8f1f5'; c.font = F(700, 24); c.fillText('joemoe.at/windshift', 60, H - 46); c.textAlign = 'right'; c.fillStyle = '#8aa6b3'; c.font = F(600, 22); c.fillText('Messung: GeoSphere · MeteoSwiss · DWD · Modell v' + MODEL_VERSION, W - 60, H - 46); c.textAlign = 'left';
   const s2 = cv.toDataURL('image/jpeg', 0.9).split(',')[1];
+  let s0 = null;
+  if (WEEK) {
+    const cv0 = document.createElement('canvas'); cv0.width = W; cv0.height = H; const d = cv0.getContext('2d');
+    const g0 = d.createRadialGradient(W / 2, 300, 50, W / 2, 300, 1100); g0.addColorStop(0, '#14293a'); g0.addColorStop(1, '#0b1620'); d.fillStyle = g0; d.fillRect(0, 0, W, H);
+    if (logo) d.drawImage(logo, 44, 40, 64, 64); d.fillStyle = '#e8f1f5'; d.font = F(800, 32); d.fillText('Windshift', 118, 84);
+    const r0 = new Date(WEEKDAYS[0].ds + 6 * 3600e3).toLocaleDateString('de-AT', { day: 'numeric', month: 'numeric', timeZone: 'Europe/Vienna' }), r1 = new Date(WEEKDAYS[6].ds + 6 * 3600e3).toLocaleDateString('de-AT', { day: 'numeric', month: 'numeric', year: 'numeric', timeZone: 'Europe/Vienna' });
+    d.fillStyle = '#4fc3a1'; d.font = F(700, 26); d.fillText(`WOCHENRÜCKBLICK · ${r0} – ${r1}`, 60, 176);
+    d.fillStyle = '#e8f1f5'; d.font = F(800, 60); d.fillText('Wir wissen: Es ist Winter.', 60, 252);
+    d.fillStyle = '#c8d7de'; d.font = F(500, 30); d.fillText(win.relaxed ? 'Aber einmal hätte es zumindest gereicht:' : 'Aber einmal hätte es richtig gut ausgesehen:', 60, 304);
+    const bx = 110, by = 380, bw = 900, bh = 520, vm = Math.max(20, Math.ceil(Math.max(...WEEKDAYS.map(x => x.maxKn)) / 5) * 5), slot = bw / 7;
+    d.font = F(500, 20); d.strokeStyle = 'rgba(255,255,255,.1)'; d.lineWidth = 1;
+    for (let v = 0; v <= vm; v += vm / 4) { const y = by + bh - v / vm * bh; d.beginPath(); d.moveTo(bx, y); d.lineTo(bx + bw, y); d.stroke(); d.fillStyle = '#8aa6b3'; d.textAlign = 'right'; d.fillText(Math.round(v), bx - 12, y + 7); }
+    d.fillStyle = 'rgba(79,195,161,.10)'; d.fillRect(bx, by + bh - 16 / vm * bh, bw, 8 / vm * bh);
+    d.textAlign = 'left'; d.fillStyle = '#4fc3a1'; d.font = F(600, 19); d.fillText('8–16 kn', bx + 8, by + bh - 16 / vm * bh + 24);
+    WEEKDAYS.forEach((x, i) => {
+      const best = x.ds === win.ds, h = x.maxKn / vm * bh, X = bx + i * slot + slot * 0.18, Wd = slot * 0.64;
+      d.fillStyle = best ? '#4fc3a1' : x.maxKn > 16 ? '#f2a93b' : '#3d6577'; shRound(d, X, by + bh - h, Wd, Math.max(h, 6), 10); d.fill();
+      d.textAlign = 'center'; d.fillStyle = best ? '#4fc3a1' : '#c8d7de'; d.font = F(800, 26); d.fillText(Math.round(x.maxKn), X + Wd / 2, by + bh - h - 14);
+      d.fillStyle = best ? '#e8f1f5' : '#8aa6b3'; d.font = F(700, 24); d.fillText(new Date(x.ds + 6 * 3600e3).toLocaleDateString('de-AT', { weekday: 'short', timeZone: 'Europe/Vienna' }), X + Wd / 2, by + bh + 36);
+      if (x.rain > 1) { d.fillStyle = '#7fb3c8'; d.font = F(600, 19); d.fillText(`☂ ${Math.round(x.rain)} mm`, X + Wd / 2, by + bh + 66); }
+    });
+    d.textAlign = 'left'; d.fillStyle = '#8aa6b3'; d.font = F(500, 20); d.fillText('stärkstes Stundenmittel am See, 8–18 Uhr, in kn', bx, by - 20);
+    d.fillStyle = '#f2c94c'; d.font = F(700, 30); d.fillText(`➜ ${dstr}, ${hm(win.start)}–${hm(win.end)}, ${st.name}`, 60, 1060);
+    d.fillStyle = '#c8d7de'; d.font = F(500, 26); d.fillText(`Ø ${k(win.mean)} kn aus ${dirName(win.dir)}, Böen bis ${k(win.gust)} kn. Wischen für das Warum →`, 60, 1106);
+    d.strokeStyle = '#21414f'; d.lineWidth = 2; d.beginPath(); d.moveTo(60, H - 92); d.lineTo(W - 60, H - 92); d.stroke();
+    d.fillStyle = '#e8f1f5'; d.font = F(700, 24); d.fillText('joemoe.at/windshift', 60, H - 46);
+    s0 = cv0.toDataURL('image/jpeg', 0.9).split(',')[1];
+  }
 
   // caption
   const why = act.map(q => { const v = avg[q.id];
@@ -154,7 +196,14 @@ const out = await page.evaluate(async ({ rows, t0, t1, win, DAY }) => {
       pfaender: 'Pfänder-Fallwind drückte auf Lochau und Bregenz', swiss: 'Hangabwind kam von den Appenzeller Hängen',
       thermal: v > 0 ? 'Landwind floss von den Ufern aufs Wasser' : 'die Thermik zog als Seewind Luft zu den Ufern' })[q.id] + ` (${Math.round(Math.abs(v) * 100)} %)`; });
   const dom = act[0] ? Math.abs(avg[act[0].id]) / act.reduce((s, q) => s + Math.abs(avg[q.id]), 0) : 0;
-  const caption = [
+  const caption = WEEK ? [
+    `🗓️ Wochenrückblick: Wir wissen, es ist Winter – aber ${dstr} zwischen ${hm(win.start)} und ${hm(win.end)} hätte es ${win.relaxed ? 'zumindest ganz okay' : 'richtig gut'} ausgesehen.`, '',
+    `${st.name}: Ø ${k(win.mean)} kn aus ${dirName(win.dir)}, Böen bis ${k(win.gust)} kn` + (win.rain != null && win.rain < 0.2 ? ', trocken.' : '.'), '',
+    `Warum? Unser Modell sagt: ${why.join('; ')}.`, '',
+    'Warst du diese Woche am Wasser? Erzähl uns davon 👇', '',
+    'Kein Meteorologe am Werk: echte Messdaten + ein vereinfachtes Erklär-Modell. Live: joemoe.at/windshift (Link in Bio)', '',
+    '#bodensee #segeln #winter #wind #vorarlberg #lakeconstance #windshift',
+  ].join('\n') : [
     `⛵ Guter Segeltag: ${st.name}, ${dstr}, ${hm(win.start)}–${hm(win.end)}`, '',
     `Ø ${k(win.mean)} kn aus ${dirName(win.dir)}, Böen bis ${k(win.gust)} kn – die Richtung blieb auf ±${Math.round(win.dstd)}° stabil` + (win.rain != null && win.rain < 0.2 ? ', und es blieb trocken.' : '.'), '',
     `Warum? Unser Modell sagt: ${why.join('; ')}.` + (dom > 0.6 ? ' Ein System dominierte – darum so konstant.' : ''), '',
@@ -162,8 +211,8 @@ const out = await page.evaluate(async ({ rows, t0, t1, win, DAY }) => {
     'Kein Meteorologe am Werk: echte Messdaten + ein vereinfachtes Erklär-Modell. Live: joemoe.at/windshift (Link in Bio)', '',
     '#bodensee #segeln #segeltag #wind #vorarlberg #lakeconstance #windshift',
   ].join('\n');
-  return { fits, version: MODEL_VERSION, s1, s2, caption };
-}, { rows, t0, t1, win, DAY });
+  return { fits, version: MODEL_VERSION, s0, s1, s2, caption };
+}, { rows, t0, t1, win, DAY, WEEK, WEEKDAYS });
 await browser.close();
 console.log('fits', out.fits.length, 'model', out.version);
 
@@ -173,11 +222,11 @@ fs.writeFileSync('out/fits.json', JSON.stringify(out.fits));
 const oidc = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=windshift-ig`, { headers: { Authorization: `bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } }).then(r => r.json());
 const auth = { Authorization: `Bearer ${oidc.value}` };
 // log fits
-const fl = await fetch(`${FN}?kind=fitlog`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ version: out.version, rows: out.fits }) });
+const fl = WEEK ? { status: 'skipped', text: async () => 'week mode' } : await fetch(`${FN}?kind=fitlog`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ version: out.version, rows: out.fits }) });
 console.log('fitlog', fl.status, (await fl.text()).slice(0, 200));
 
-if (!win) { console.log('No good window today.'); process.exit(0); }
-let imgs = [out.s1, out.s2].map(b => Buffer.from(b, 'base64'));
+if (!win) { console.log(WEEK ? 'No usable window this week – no weekly post.' : 'No good window today.'); process.exit(0); }
+let imgs = [out.s0, out.s1, out.s2].filter(Boolean).map(b => Buffer.from(b, 'base64'));
 const EXTRA = process.env.EXTRA_DIR;
 if (EXTRA) { const fl = fs.readdirSync(EXTRA).filter(f => /\.jpe?g$/i.test(f)).sort(); const rd = f => fs.readFileSync(`${EXTRA}/${f}`);
   imgs = [...fl.filter(f => f.startsWith('a')).map(rd), ...imgs, ...fl.filter(f => f.startsWith('z')).map(rd)]; }
@@ -188,5 +237,5 @@ const urls = [];
 for (const b of imgs) { const r = await fetch(`${FN}?kind=slide&dry=1`, { method: 'POST', headers: { ...auth, 'Content-Type': 'image/jpeg' }, body: b }).then(r => r.json()); if (!r.ok) throw new Error(JSON.stringify(r)); urls.push(r.image_url); }
 console.log('slides', urls);
 if (DRY) process.exit(0);
-const res = await fetch(`${FN}?kind=carousel`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, caption: out.caption, lock: FORCE ? undefined : `review-${DAY}` }) });
+const res = await fetch(`${FN}?kind=carousel`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, caption: out.caption, lock: FORCE ? undefined : `${WEEK ? 'week' : 'review'}-${DAY}` }) });
 const body = await res.text(); console.log(res.status, body); if (!res.ok && res.status !== 409) process.exit(1);

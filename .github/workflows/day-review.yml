@@ -5,6 +5,7 @@ on:
     inputs:
       day: { description: 'Day YYYY-MM-DD (default: today)', required: false }
       dry: { description: 'Dry run (render + upload only)', type: boolean, default: true }
+      week: { description: 'Weekly summary (7 days ending with day)', type: boolean, default: false }
       force: { description: 'Ignore once-per-day lock', type: boolean, default: false }
       station: { description: 'Manual window: station id (lindau/bregenz/rohrspitz/altenrhein)', required: false }
       from: { description: 'Manual window start HH:MM', required: false }
@@ -24,6 +25,7 @@ jobs:
       - run: node scripts/day-review.mjs
         env:
           DAY: ${{ inputs.day }}
+          WEEK: ${{ inputs.week }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry || 'false' }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || 'false' }}
           WIN_STATION: ${{ inputs.station }}
