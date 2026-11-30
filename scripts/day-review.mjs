@@ -236,6 +236,6 @@ console.log(out.caption);
 const urls = [];
 for (const b of imgs) { const r = await fetch(`${FN}?kind=slide&dry=1`, { method: 'POST', headers: { ...auth, 'Content-Type': 'image/jpeg' }, body: b }).then(r => r.json()); if (!r.ok) throw new Error(JSON.stringify(r)); urls.push(r.image_url); }
 console.log('slides', urls);
-if (DRY) { imgs.forEach((b, i) => console.log(`SLIDE${i}B64:` + b.toString('base64'))); process.exit(0); }   // dry: slides in the log for review
+if (DRY) { imgs.forEach((b, i) => { const t = b.toString('base64'); for (let k = 0; k * 60000 < t.length; k++) console.log(`SLIDE${i}P${k}:` + t.slice(k * 60000, (k + 1) * 60000)); }); process.exit(0); }   // dry: slides in the log for review
 const res = await fetch(`${FN}?kind=carousel`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ urls, caption: out.caption, lock: FORCE ? undefined : `${WEEK ? 'week' : 'review'}-${DAY}` }) });
 const body = await res.text(); console.log(res.status, body); if (!res.ok && res.status !== 409) process.exit(1);
